@@ -3,9 +3,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 use crate::providers::{
-    gemini_contents, http_error, sse, ChatOutcome, ChatRequest, ProviderSpec,
+    gemini_contents, http_error, sse, tool_defs, ChatOutcome, ChatRequest, ProviderSpec,
 };
-use crate::types::{Delta, Usage};
+use crate::types::{Delta, Effort, ToolCall, Usage};
 
 pub async fn stream(
     spec: &ProviderSpec,
@@ -76,6 +76,18 @@ pub async fn stream(
                                 });
                             }
                         }
+                        if let Some(call) = part.get("functionCall") {
+                            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            out.tool_calls.push(ToolCall {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: name.to_string(),
+                                arguments: args.to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -114,12 +126,28 @@ fn payload(req: &ChatRequest) -> Value {
         "model": req.model,
         "input": input_text.trim(),
         "stream": true,
+        "store": true,
     });
     
     if !system.trim().is_empty() {
         body["system_instruction"] = json!({"text": system.trim_end()});
     }
     
+    let decls: Vec<Value> = tool_defs(&req.tools)
+        .into_iter()
+        .map(|(name, desc, params)| {
+            json!({
+                "name": name,
+                "description": desc,
+                "parameters": if params.is_null() { json!({"type": "object", "properties": {}}) } else { params.clone() },
+            })
+        })
+        .collect();
+    
+    if !decls.is_empty() {
+        body["tools"] = json!([{ "function_declarations": decls }]);
+    }
+
     if req.reasoning && req.effort != Effort::Auto {
         let budget = req.effort.budget();
         body["generation_config"] = json!({"thinking_budget": budget});
